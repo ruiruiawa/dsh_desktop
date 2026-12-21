@@ -343,3 +343,85 @@ test('push 含 warning 时记录日志，成功数据正常出站', async () => 
   assert.strictEqual(calls.logs.length, 1);
   assert.ok(calls.logs[0].includes('http://'));
 });
+
+test('失败后切到禁用（showBalanceDock=false）：取消已有退避定时器并清零失败计数', async () => {
+  let settings = {};
+  const calls = { queryBalance: 0, push: [] };
+  const scheduler = createBalanceScheduler({
+    getHome: () => 'C:/tmp-test-dsh-home',
+    getSettings: () => settings,
+    queryBalance: async () => {
+      calls.queryBalance += 1;
+      throw new Error('network down');
+    },
+    queryOpencodeUsage: async () => ({ ok: false, disabled: true }),
+    readActiveModel: () => 'deepseek-v4-flash',
+    effectivePrice: () => ({ cacheMiss: 3, cacheHit: 0.1, output: 9 }),
+    priceTable: () => ({}),
+    isPeakHour: () => true,
+    push: (r) => calls.push.push(r),
+    log: () => {},
+    retryDelaysMs: [30, 60, 120],
+    pollMs: 0,
+  });
+
+  await scheduler.refresh();
+  assert.strictEqual(calls.queryBalance, 1);
+  assert.strictEqual(scheduler.state().consecutiveFailures, 1);
+
+  // 用户在退避定时器触发前关闭余额栏
+  settings = { showBalanceDock: false };
+  const disabledResult = await scheduler.refresh();
+  assert.strictEqual(disabledResult.disabled, true);
+  assert.strictEqual(scheduler.state().consecutiveFailures, 0, '禁用后应清零连续失败计数');
+
+  // 等待超过退避周期，旧的 retryTimer 不得再触发
+  await sleep(80);
+  assert.strictEqual(calls.queryBalance, 1, '禁用后不得再触发余额查询');
+  assert.strictEqual(calls.push.length, 2, '禁用后不应有旧定时器触发额外推送');
+  scheduler.stop();
+});
+
+test('stop() 后立即 start()：作废停机前的在途请求，发起新请求且不回写旧数据', async () => {
+  let reqCount = 0;
+  let resolveFirst;
+  const pushed = [];
+  const scheduler = createBalanceScheduler({
+    getHome: () => 'C:/tmp-test-dsh-home',
+    getSettings: () => ({}),
+    queryBalance: async () => {
+      reqCount += 1;
+      if (reqCount === 1) {
+        await new Promise((r) => { resolveFirst = r; });
+        return { ok: true, balances: [{ currency: 'CNY', total: 1, granted: 0, toppedUp: 1 }] };
+      }
+      await sleep(10);
+      return { ok: true, balances: [{ currency: 'CNY', total: 99, granted: 0, toppedUp: 99 }] };
+    },
+    queryOpencodeUsage: async () => ({ ok: false, disabled: true }),
+    readActiveModel: () => 'deepseek-v4-flash',
+    effectivePrice: () => ({ cacheMiss: 3, cacheHit: 0.1, output: 9 }),
+    priceTable: () => ({}),
+    isPeakHour: () => true,
+    push: (r) => pushed.push(r),
+    log: () => {},
+    pollMs: 0,
+  });
+
+  const stalePromise = scheduler.refresh();
+  await waitFor(() => typeof resolveFirst === 'function', '第一个请求进入在途状态');
+
+  scheduler.stop();
+  scheduler.start(); // 必须发起第 2 个新请求，而非复用 stop 前的 stalePromise
+
+  await waitFor(() => pushed.length === 1, '新请求完成并推送');
+  assert.strictEqual(reqCount, 2, 'stop 后重新 start 应发起新请求');
+  assert.strictEqual(pushed[0].balances[0].total, 99);
+
+  // 停机前的慢请求随后返回：不得推送，也不得覆盖 cache
+  resolveFirst();
+  await stalePromise;
+  assert.strictEqual(pushed.length, 1, '停机前的陈旧请求不得推送');
+  assert.strictEqual(scheduler.getCache().balances[0].total, 99, '停机前的陈旧请求不得覆盖 cache');
+  scheduler.stop();
+});

@@ -130,13 +130,13 @@ function createBalanceScheduler(options) {
     push(result);
     if (result.warning) log('balance', '余额警告: ' + result.warning);
     if (result.opencodeGo && result.opencodeGo.warning) log('balance', 'OpenCode Go 警告: ' + result.opencodeGo.warning);
-    if (result.ok) {
+    if (result.ok || result.disabled) {
       consecutiveFailures = 0;
       if (retryTimer) {
         clearTimeout(retryTimer);
         retryTimer = null;
       }
-    } else if (!result.disabled) {
+    } else {
       consecutiveFailures += 1;
       scheduleRetry();
     }
@@ -169,7 +169,7 @@ function createBalanceScheduler(options) {
         if (seq === latestSeq && !stopped) apply(result);
         return result;
       } finally {
-        inFlight = null;
+        if (inFlight === run) inFlight = null;
       }
     })();
     inFlight = run;
@@ -202,9 +202,11 @@ function createBalanceScheduler(options) {
     }
   }
 
-  /** 停止：清空轮询与重试定时器（应用退出前调用）。幂等。 */
+  /** 停止：作废在途请求并清空轮询与重试定时器（应用退出前调用）。幂等。 */
   function stop() {
     stopped = true;
+    latestSeq += 1;
+    inFlight = null;
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
